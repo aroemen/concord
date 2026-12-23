@@ -1,0 +1,79 @@
+[tools]
+rust = "1.99.1"
+cmake = "4.5.2"
+python = "3.13.18"
+
+# Platform compilers, libclang, and native libraries: see README.md (Build from source).
+[tasks.build]
+description = "Build Concord with a local version and link it to ~/.local/bin/concord"
+dir = "{{config_root}}"
+usage = 'flag "--debug" help="Build with Cargo’s debug profile instead of release"'
+run = '''
+set -eu
+profile=release
+set -- --release
+if [ "${usage_debug:-false}" = true ]; then
+  profile=debug
+  set --
+fi
+build_dir=target/local-build
+mkdir -p "$build_dir"
+ln -sfn "$PWD/src" "$build_dir/src"
+commit=$(git rev-parse --short HEAD)
+python3 - "$build_dir" "$commit" <<'PY'
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+build_dir = Path(sys.argv[1])
+manifest, lock = (Path(name).read_text() for name in ("Cargo.toml", "Cargo.lock"))
+base = tomllib.loads(manifest)["package"]["version"]
+major, minor, patch = base.split("+", 1)[0].split("-", 1)[0].split(".")
+version = f"{major}.{minor}.{int(patch) + 1}-local.g{sys.argv[2]}"
+
+for name, text, prefix in (
+    ("Cargo.toml", manifest, r'^\[package\]\n(?:(?!^\[).)*?^version = '),
+    ("Cargo.lock", lock, r'^\[\[package\]\]\nname = "concord"\nversion = '),
+):
+    updated, count = re.subn(f'(?ms)({prefix})"{re.escape(base)}"', lambda m: f'{m[1]}"{version}"', text)
+    if count != 1:
+        raise SystemExit(f"Expected exactly one Concord version in {name}")
+    (build_dir / name).write_text(updated)
+
+print(f"Building Concord {version}")
+PY
+cargo build --locked --manifest-path "$build_dir/Cargo.toml" --target-dir target "$@"
+binary="$PWD/target/$profile/concord"
+link="$HOME/.local/bin/concord"
+test -x "$binary"
+if [ "$profile" = debug ] && [ "$(uname -s)" = Darwin ]; then
+  dsymutil "$binary"
+fi
+mkdir -p "$HOME/.local/bin"
+if [ -e "$link" ] && [ ! -L "$link" ]; then
+  echo "Refusing to replace $link: not a symlink" >&2
+  exit 1
+fi
+ln -sfn "$binary" "$link"
+'''
+
+[tasks.clean]
+description = "Remove build targets and the local Concord symlink"
+usage = 'flag "--dependencies" help="Also remove the Cargo registry and git caches"'
+run = '''
+set -eu
+rm -rf target
+link="$HOME/.local/bin/concord"
+if [ -L "$link" ]; then
+  rm "$link"
+fi
+if [ "${usage_dependencies:-false}" = true ]; then
+  cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  rm -rf "$cargo_home/registry" "$cargo_home/git"
+fi
+'''
+
+[tasks.test]
+description = "Run Concord's tests with all features"
+run = "cargo test --locked --all-features"
